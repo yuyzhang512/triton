@@ -4992,3 +4992,212 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32} {
     tt.return
   }
 }
+
+// -----
+
+// #blocked1 sliced along dim 1 and #blocked2 sliced along dim 0 are equivalent
+// layouts. Rematerializing the second convert reuses the load already
+// rematerialized for the first one instead of loading the vector again.
+
+#blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 4], order = [0, 1]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-DAG: [[$S1:#.*]] = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+  // CHECK-DAG: [[$S2:#.*]] = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 4], order = [0, 1]}>
+  // CHECK-LABEL: @remat_reuses_load_in_equivalent_layout
+  // CHECK: [[LOAD:%.*]] = tt.load {{.*}} : tensor<32x!tt.ptr<f32>, #ttg.slice<{dim = 1, parent = [[$S1]]}>>
+  // CHECK-NOT: tt.load {{.*}} : tensor<32x!tt.ptr<f32>
+  // CHECK: [[CVT:%.*]] = ttg.convert_layout [[LOAD]] : tensor<32xf32, #ttg.slice<{dim = 1, parent = [[$S1]]}>> -> tensor<32xf32, #ttg.slice<{dim = 0, parent = [[$S2]]}>>
+  // CHECK-NOT: tt.load {{.*}} : tensor<32x!tt.ptr<f32>
+  // CHECK: tt.expand_dims [[LOAD]] {axis = 1 : i32}
+  // CHECK: tt.expand_dims [[CVT]] {axis = 0 : i32}
+  tt.func @remat_reuses_load_in_equivalent_layout(%x: !tt.ptr<f32>, %a: tensor<32x64x!tt.ptr<f32>, #blocked1>, %b: tensor<64x32x!tt.ptr<f32>, #blocked2>) {
+    %r = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #blocked0>
+    %s = tt.splat %x : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #blocked0>
+    %p = tt.addptr %s, %r : tensor<32x!tt.ptr<f32>, #blocked0>, tensor<32xi32, #blocked0>
+    %v = tt.load %p : tensor<32x!tt.ptr<f32>, #blocked0>
+    %v1 = ttg.convert_layout %v : tensor<32xf32, #blocked0> -> tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+    %e1 = tt.expand_dims %v1 {axis = 1 : i32} : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked1}>> -> tensor<32x1xf32, #blocked1>
+    %b1 = tt.broadcast %e1 : tensor<32x1xf32, #blocked1> -> tensor<32x64xf32, #blocked1>
+    %la = tt.load %a : tensor<32x64x!tt.ptr<f32>, #blocked1>
+    %sa = arith.mulf %la, %b1 : tensor<32x64xf32, #blocked1>
+    tt.store %a, %sa : tensor<32x64x!tt.ptr<f32>, #blocked1>
+    %v2 = ttg.convert_layout %v : tensor<32xf32, #blocked0> -> tensor<32xf32, #ttg.slice<{dim = 0, parent = #blocked2}>>
+    %e2 = tt.expand_dims %v2 {axis = 0 : i32} : tensor<32xf32, #ttg.slice<{dim = 0, parent = #blocked2}>> -> tensor<1x32xf32, #blocked2>
+    %b2 = tt.broadcast %e2 : tensor<1x32xf32, #blocked2> -> tensor<64x32xf32, #blocked2>
+    %lb = tt.load %b : tensor<64x32x!tt.ptr<f32>, #blocked2>
+    %sb = arith.mulf %lb, %b2 : tensor<64x32xf32, #blocked2>
+    tt.store %b, %sb : tensor<64x32x!tt.ptr<f32>, #blocked2>
+    tt.return
+  }
+
+  // The pointers are carried by the loop. Without reuse, both the load and the
+  // pointer iter_arg were duplicated.
+  // CHECK-LABEL: @remat_reuses_masked_load_in_equivalent_layout_in_loop
+  // CHECK: scf.for {{.*}} iter_args({{%.*}} = {{%.*}}) -> (tensor<32x!tt.ptr<f32>, #ttg.slice<{dim = 1, parent = [[$S1]]}>>)
+  // CHECK: [[LOAD:%.*]] = tt.load
+  // CHECK-NOT: tt.load
+  // CHECK: ttg.convert_layout [[LOAD]] : tensor<32xf32, #ttg.slice<{dim = 1, parent = [[$S1]]}>> -> tensor<32xf32, #ttg.slice<{dim = 0, parent = [[$S2]]}>>
+  // CHECK-NOT: tt.load
+  // CHECK: scf.yield
+  tt.func @remat_reuses_masked_load_in_equivalent_layout_in_loop(%x: !tt.ptr<f32>, %a: tensor<32x64x!tt.ptr<f32>, #blocked1>, %b: tensor<64x32x!tt.ptr<f32>, #blocked2>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c32 = arith.constant dense<32> : tensor<32xi32, #blocked0>
+    %zero = arith.constant dense<0.0> : tensor<32xf32, #blocked0>
+    %r = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #blocked0>
+    %s = tt.splat %x : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #blocked0>
+    %p0 = tt.addptr %s, %r : tensor<32x!tt.ptr<f32>, #blocked0>, tensor<32xi32, #blocked0>
+    %ns = tt.splat %n : i32 -> tensor<32xi32, #blocked0>
+    %m = arith.cmpi slt, %r, %ns : tensor<32xi32, #blocked0>
+    %res = scf.for %i = %c0 to %n step %c1 iter_args(%p = %p0) -> (tensor<32x!tt.ptr<f32>, #blocked0>) : i32 {
+      %v = tt.load %p, %m, %zero : tensor<32x!tt.ptr<f32>, #blocked0>
+      %v1 = ttg.convert_layout %v : tensor<32xf32, #blocked0> -> tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+      %e1 = tt.expand_dims %v1 {axis = 1 : i32} : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked1}>> -> tensor<32x1xf32, #blocked1>
+      %b1 = tt.broadcast %e1 : tensor<32x1xf32, #blocked1> -> tensor<32x64xf32, #blocked1>
+      tt.store %a, %b1 : tensor<32x64x!tt.ptr<f32>, #blocked1>
+      %v2 = ttg.convert_layout %v : tensor<32xf32, #blocked0> -> tensor<32xf32, #ttg.slice<{dim = 0, parent = #blocked2}>>
+      %e2 = tt.expand_dims %v2 {axis = 0 : i32} : tensor<32xf32, #ttg.slice<{dim = 0, parent = #blocked2}>> -> tensor<1x32xf32, #blocked2>
+      %b2 = tt.broadcast %e2 : tensor<1x32xf32, #blocked2> -> tensor<64x32xf32, #blocked2>
+      tt.store %b, %b2 : tensor<64x32x!tt.ptr<f32>, #blocked2>
+      %pn = tt.addptr %p, %c32 : tensor<32x!tt.ptr<f32>, #blocked0>, tensor<32xi32, #blocked0>
+      scf.yield %pn : tensor<32x!tt.ptr<f32>, #blocked0>
+    }
+    tt.return
+  }
+
+  // Slices of the same parent along different dims are not equivalent, so the
+  // load is still rematerialized in each layout.
+  // CHECK-LABEL: @remat_keeps_load_in_different_layouts
+  // CHECK-COUNT-2: tt.load {{.*}} : tensor<32x!tt.ptr<f32>
+  // CHECK-NOT: ttg.convert_layout
+  tt.func @remat_keeps_load_in_different_layouts(%x: !tt.ptr<f32>, %a: tensor<32x64x!tt.ptr<f32>, #blocked1>, %b: tensor<64x32x!tt.ptr<f32>, #blocked1>) {
+    %r = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #blocked0>
+    %s = tt.splat %x : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #blocked0>
+    %p = tt.addptr %s, %r : tensor<32x!tt.ptr<f32>, #blocked0>, tensor<32xi32, #blocked0>
+    %v = tt.load %p : tensor<32x!tt.ptr<f32>, #blocked0>
+    %v1 = ttg.convert_layout %v : tensor<32xf32, #blocked0> -> tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+    %e1 = tt.expand_dims %v1 {axis = 1 : i32} : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked1}>> -> tensor<32x1xf32, #blocked1>
+    %b1 = tt.broadcast %e1 : tensor<32x1xf32, #blocked1> -> tensor<32x64xf32, #blocked1>
+    tt.store %a, %b1 : tensor<32x64x!tt.ptr<f32>, #blocked1>
+    %v2 = ttg.convert_layout %v : tensor<32xf32, #blocked0> -> tensor<32xf32, #ttg.slice<{dim = 0, parent = #blocked1}>>
+    %e2 = tt.expand_dims %v2 {axis = 0 : i32} : tensor<32xf32, #ttg.slice<{dim = 0, parent = #blocked1}>> -> tensor<1x32xf32, #blocked1>
+    %b2 = tt.broadcast %e2 : tensor<1x32xf32, #blocked1> -> tensor<64x32xf32, #blocked1>
+    tt.store %b, %b2 : tensor<64x32x!tt.ptr<f32>, #blocked1>
+    tt.return
+  }
+}
+
+// -----
+
+#b0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#b1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#b2 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 4], order = [0, 1]}>
+#S1 = #ttg.slice<{dim = 1, parent = #b1}>
+#S2 = #ttg.slice<{dim = 0, parent = #b2}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // The conversions of %v in each branch are equivalent, but each only
+  // dominates the uses in its own branch. The rematerialized branch ops must
+  // not reuse a conversion from the other branch.
+  // CHECK-LABEL: @remat_equivalent_layout_respects_dominance
+  // CHECK: scf.if
+  // CHECK: [[X1:%.*]] = ttg.convert_layout %arg0
+  // CHECK: math.exp %arg0
+  // CHECK: } else {
+  // CHECK: [[X2:%.*]] = ttg.convert_layout %arg0
+  // CHECK: math.sin %arg0
+  // CHECK: }
+  // CHECK: ttg.convert_layout
+  tt.func @remat_equivalent_layout_respects_dominance(%v: tensor<32xf32, #b0>, %c: i1, %pa: tensor<32x64x!tt.ptr<f32>, #b1>, %pb: tensor<64x32x!tt.ptr<f32>, #b2>, %pc: tensor<32x64x!tt.ptr<f32>, #b1>) {
+    %r = scf.if %c -> tensor<32xf32, #b0> {
+      %x1 = ttg.convert_layout %v : tensor<32xf32, #b0> -> tensor<32xf32, #S1>
+      %e1 = tt.expand_dims %x1 {axis = 1 : i32} : tensor<32xf32, #S1> -> tensor<32x1xf32, #b1>
+      %bb1 = tt.broadcast %e1 : tensor<32x1xf32, #b1> -> tensor<32x64xf32, #b1>
+      tt.store %pa, %bb1 : tensor<32x64x!tt.ptr<f32>, #b1>
+      %u3 = math.exp %v : tensor<32xf32, #b0>
+      scf.yield %u3 : tensor<32xf32, #b0>
+    } else {
+      %x2 = ttg.convert_layout %v : tensor<32xf32, #b0> -> tensor<32xf32, #S2>
+      %e2 = tt.expand_dims %x2 {axis = 0 : i32} : tensor<32xf32, #S2> -> tensor<1x32xf32, #b2>
+      %bb2 = tt.broadcast %e2 : tensor<1x32xf32, #b2> -> tensor<64x32xf32, #b2>
+      tt.store %pb, %bb2 : tensor<64x32x!tt.ptr<f32>, #b2>
+      %u1 = math.sin %v : tensor<32xf32, #b0>
+      scf.yield %u1 : tensor<32xf32, #b0>
+    }
+    %rc = ttg.convert_layout %r : tensor<32xf32, #b0> -> tensor<32xf32, #S1>
+    %e = tt.expand_dims %rc {axis = 1 : i32} : tensor<32xf32, #S1> -> tensor<32x1xf32, #b1>
+    %bb = tt.broadcast %e : tensor<32x1xf32, #b1> -> tensor<32x64xf32, #b1>
+    tt.store %pc, %bb : tensor<32x64x!tt.ptr<f32>, #b1>
+    tt.return
+  }
+
+  // %v cannot be rematerialized, so its conversion to #S2 is kept. It must not
+  // be reused for #S1: the no-op conversion appended to it would fold back
+  // into a real conversion of %v and the pass would not converge.
+  // CHECK-LABEL: @remat_does_not_reuse_kept_convert_in_equivalent_layout
+  // CHECK: [[V:%.*]] = scf.for
+  // CHECK: ttg.convert_layout [[V]] : tensor<32xf32, #{{.*}}> -> tensor<32xf32, #ttg.slice<{dim = 0
+  // CHECK: [[W:%.*]] = math.exp [[V]] : tensor<32xf32, #blocked{{[0-9]*}}>
+  // CHECK: ttg.convert_layout [[W]]
+  tt.func @remat_does_not_reuse_kept_convert_in_equivalent_layout(%x: !tt.ptr<f32>, %n: i32, %pb: tensor<64x32x!tt.ptr<f32>, #b2>, %pc: tensor<32x64x!tt.ptr<f32>, #b1>) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0.0> : tensor<32xf32, #b0>
+    %rg = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #b0>
+    %s = tt.splat %x : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #b0>
+    %p = tt.addptr %s, %rg : tensor<32x!tt.ptr<f32>, #b0>, tensor<32xi32, #b0>
+    %v = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %zero) -> (tensor<32xf32, #b0>) : i32 {
+      %l = tt.load %p : tensor<32x!tt.ptr<f32>, #b0>
+      %a = arith.addf %acc, %l : tensor<32xf32, #b0>
+      scf.yield %a : tensor<32xf32, #b0>
+    }
+    %x2 = ttg.convert_layout %v : tensor<32xf32, #b0> -> tensor<32xf32, #S2>
+    %e2 = tt.expand_dims %x2 {axis = 0 : i32} : tensor<32xf32, #S2> -> tensor<1x32xf32, #b2>
+    %bb2 = tt.broadcast %e2 : tensor<1x32xf32, #b2> -> tensor<64x32xf32, #b2>
+    tt.store %pb, %bb2 : tensor<64x32x!tt.ptr<f32>, #b2>
+    %w = math.exp %v : tensor<32xf32, #b0>
+    %rc = ttg.convert_layout %w : tensor<32xf32, #b0> -> tensor<32xf32, #S1>
+    %e = tt.expand_dims %rc {axis = 1 : i32} : tensor<32xf32, #S1> -> tensor<32x1xf32, #b1>
+    %bb = tt.broadcast %e : tensor<32x1xf32, #b1> -> tensor<32x64xf32, #b1>
+    tt.store %pc, %bb : tensor<32x64x!tt.ptr<f32>, #b1>
+    tt.return
+  }
+}
+
+// -----
+
+#b1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#L2 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [16, 0]], lane = [[0, 8], [0, 16], [0, 32], [1, 0], [2, 0]], warp = [[4, 0], [8, 0]], block = []}>
+#bt = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [1, 4], order = [0, 1]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // #b1 and #L2 are equivalent. Hoisting the second convert above the
+  // broadcast must still happen even though the first hoist already produced
+  // a value in an equivalent layout.
+  // CHECK-LABEL: @hoist_convert_above_broadcast_with_equivalent_remat
+  // CHECK: [[E:%.*]] = tt.expand_dims
+  // CHECK: ttg.convert_layout [[E]] : tensor<32x1xi8
+  // CHECK: tt.broadcast
+  // CHECK: ttg.convert_layout [[E]] : tensor<32x1xi8
+  // CHECK: tt.broadcast
+  // CHECK-NOT: ttg.convert_layout
+  // CHECK: tt.return
+  tt.func @hoist_convert_above_broadcast_with_equivalent_remat(%pp: tensor<32x!tt.ptr<i8>, #ttg.slice<{dim = 1, parent = #bt}>>, %n: i32, %pa: tensor<32x64x!tt.ptr<f32>, #b1>, %pl: tensor<32x64x!tt.ptr<f32>, #L2>) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0> : tensor<32xi8, #ttg.slice<{dim = 1, parent = #bt}>>
+    %v = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %zero) -> (tensor<32xi8, #ttg.slice<{dim = 1, parent = #bt}>>) : i32 {
+      %l = tt.load %pp : tensor<32x!tt.ptr<i8>, #ttg.slice<{dim = 1, parent = #bt}>>
+      %a = arith.addi %acc, %l : tensor<32xi8, #ttg.slice<{dim = 1, parent = #bt}>>
+      scf.yield %a : tensor<32xi8, #ttg.slice<{dim = 1, parent = #bt}>>
+    }
+    %ed = tt.expand_dims %v {axis = 1 : i32} : tensor<32xi8, #ttg.slice<{dim = 1, parent = #bt}>> -> tensor<32x1xi8, #bt>
+    %b = tt.broadcast %ed : tensor<32x1xi8, #bt> -> tensor<32x64xi8, #bt>
+    %g = arith.sitofp %b : tensor<32x64xi8, #bt> to tensor<32x64xf32, #bt>
+    %x1 = ttg.convert_layout %g : tensor<32x64xf32, #bt> -> tensor<32x64xf32, #b1>
+    tt.store %pa, %x1 : tensor<32x64x!tt.ptr<f32>, #b1>
+    %x2 = ttg.convert_layout %g : tensor<32x64xf32, #bt> -> tensor<32x64xf32, #L2>
+    tt.store %pl, %x2 : tensor<32x64x!tt.ptr<f32>, #L2>
+    tt.return
+  }
+}

@@ -125,6 +125,11 @@ public:
   Value getRematValue(Value value, Attribute encoding) const {
     return rematMapping.lookup(value).lookup(encoding);
   }
+  // Get a remat'ed value whose encoding is spelled differently from
+  // \p encoding but places every element in the same registers, and that
+  // dominates \p user.
+  Value getEquivalentRematValue(Value value, Attribute encoding,
+                                Operation *user) const;
 
   bool backwardRematerialization(bool disableRematSplitting);
 
@@ -194,6 +199,10 @@ private:
   // key that we know will always be replaced at the same time (e.g. different
   // block args or results of an scf op).
   DenseMap<Value, DenseMap<Attribute, Value>> rematMapping;
+  // Whether a rematerialization in an equivalent encoding may be reused. Only
+  // backward rematerialization enables it: the hoisting paths need the slice
+  // to reach the op they hoist above, and would give up if it stopped early.
+  bool reuseEquivalentRemats = false;
   FuncOp funcOp;
   DominanceInfo domInfo;
   PostDominanceInfo postDomInfo;
@@ -697,8 +706,20 @@ void LayoutRematerialization::rewriteSlice(
     const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
     ConvertLayoutOp convertOp, IRMapping &mapping) {
   for (const auto &[value, encoding] : layout) {
-    if (Value remat = existingRemats.lookup({value, encoding}))
-      mapping.map(value, remat);
+    Value remat = existingRemats.lookup({value, encoding});
+    if (!remat)
+      continue;
+    // The existing value may be spelled in an equivalent encoding. Convert it
+    // to the requested spelling; the conversion is a no-op after lowering.
+    auto rematType = cast<RankedTensorType>(remat.getType());
+    if (rematType.getEncoding() != encoding) {
+      OpBuilder builder(convertOp.getContext());
+      builder.setInsertionPointAfterValue(remat);
+      remat = ConvertLayoutOp::create(builder, remat.getLoc(),
+                                      rematType.cloneWithEncoding(encoding),
+                                      remat);
+    }
+    mapping.map(value, remat);
   }
 
   SetVector<Operation *> opsToRewrite;
@@ -861,15 +882,77 @@ void LayoutRematerialization::rewriteSlice(
   rewriteSlice(slice, layout, existingRemats, convertOp, mapping);
 }
 
+// Return true if \p a is defined before \p b, given that both dominate a common
+// use and therefore lie on one dominator chain.
+static bool isDefinedBefore(Value a, Value b, const DominanceInfo &domInfo) {
+  if (Operation *bOp = b.getDefiningOp()) {
+    if (a.getDefiningOp() == bOp)
+      return cast<OpResult>(a).getResultNumber() <
+             cast<OpResult>(b).getResultNumber();
+    return domInfo.properlyDominates(a, bOp);
+  }
+  Block *aBlock = a.getParentBlock();
+  Block *bBlock = b.getParentBlock();
+  if (aBlock != bBlock)
+    return domInfo.properlyDominates(aBlock, bBlock);
+  auto aArg = dyn_cast<BlockArgument>(a);
+  return aArg && aArg.getArgNumber() < cast<BlockArgument>(b).getArgNumber();
+}
+
+Value LayoutRematerialization::getEquivalentRematValue(Value value,
+                                                       Attribute encoding,
+                                                       Operation *user) const {
+  auto it = rematMapping.find(value);
+  auto layout = dyn_cast<LayoutEncodingTrait>(encoding);
+  if (it == rematMapping.end() || !layout)
+    return Value();
+  ArrayRef<int64_t> shape = cast<RankedTensorType>(value.getType()).getShape();
+  Value best;
+  for (const auto &[otherEncoding, remat] : it->second) {
+    // A conversion kept from an earlier iteration is not a free source: the
+    // no-op conversion appended to it would fold into a real one.
+    auto other = dyn_cast<LayoutEncodingTrait>(otherEncoding);
+    if (!other || other == layout || remat.getDefiningOp<ConvertLayoutOp>() ||
+        !domInfo.properlyDominates(remat, user) ||
+        !areLayoutsEquivalent(shape, other, layout))
+      continue;
+    // Pick the earliest candidate so the choice does not depend on the
+    // iteration order of the map.
+    if (!best || isDefinedBefore(remat, best, domInfo))
+      best = remat;
+  }
+  return best;
+}
+
 Value LayoutRematerialization::getExistingConversion(
     OpOperand &value, Attribute encoding,
     DenseMap<std::pair<Value, Attribute>, Value> &existingRemats) const {
-  Value remat = getRematValue(value.get(), encoding);
-  if (!remat)
+  Operation *user = value.getOwner();
+  // `existingRemats` holds a single replacement for all uses of the value, so
+  // once one has been chosen, every other use must agree with it.
+  auto it = existingRemats.find({value.get(), encoding});
+  if (it != existingRemats.end()) {
+    if (it->second && domInfo.properlyDominates(it->second, user))
+      return it->second;
+    it->second = Value();
     return Value();
+  }
+  Value remat = getRematValue(value.get(), encoding);
   // `value` can be replaced with an existing rematerialization if it
   // dominates the current use of value.
-  Operation *user = value.getOwner();
+  if (reuseEquivalentRemats &&
+      (!remat || !domInfo.properlyDominates(remat, user))) {
+    // Fall back to a rematerialization in an equivalent encoding. Reusing it
+    // only needs a no-op conversion, whereas rematerializing the slice again
+    // would duplicate it (e.g. a load).
+    if (Value equivalent =
+            getEquivalentRematValue(value.get(), encoding, user)) {
+      existingRemats.try_emplace({value.get(), encoding}, equivalent);
+      return equivalent;
+    }
+  }
+  if (!remat)
+    return Value();
   if (domInfo.properlyDominates(remat, user)) {
     existingRemats.try_emplace({value.get(), encoding}, remat);
     return remat;
@@ -1193,9 +1276,11 @@ bool LayoutRematerialization::backwardRematerialization(
   SetVector<Value> slice;
   DenseMap<Value, Attribute> layout;
   DenseMap<std::pair<Value, Attribute>, Value> existingRemats;
+  reuseEquivalentRemats = true;
   LogicalResult result = getRematerializableSlice(
       convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout,
       existingRemats);
+  reuseEquivalentRemats = false;
   if (result.failed()) {
     LDBG("  getRematerializableSlice failed");
     return false;
